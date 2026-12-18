@@ -38,6 +38,7 @@ def _make_pipeline(
         user_mapping_file=str(mapping_path),
         user_agent_preferences_file=str(tmp_path / "prefs.json"),
         prewarm_config_file=str(tmp_path / "missing_prewarm.json"),
+        user_configs_dir=str(tmp_path / "user_configs"),
         goose_model=goose_model,
         hermes_model=hermes_model,
         agents={
@@ -522,7 +523,8 @@ async def test_concurrency_locking_and_impersonation_execution(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_handle_message_default_agent_model_applied_on_session_creation(tmp_path):
+async def test_handle_message_default_agent_model_applied_on_session_creation(
+        tmp_path):
     client = MagicMock()
     client.create_session = AsyncMock(return_value="sid_default")
     client.set_model = AsyncMock(return_value={})
@@ -532,8 +534,7 @@ async def test_handle_message_default_agent_model_applied_on_session_creation(tm
 
     client.prompt = ok_prompt
     _, _, _, _, sessions, _, pipeline = _make_pipeline(
-        tmp_path, client=client, goose_model="claude-3-5-sonnet"
-    )
+        tmp_path, client=client, goose_model="claude-3-5-sonnet")
 
     await pipeline.handle_message(
         {
@@ -545,12 +546,14 @@ async def test_handle_message_default_agent_model_applied_on_session_creation(tm
         None,
         "alice",
     )
-    client.set_model.assert_awaited_once_with("sid_default", "claude-3-5-sonnet")
+    client.set_model.assert_awaited_once_with("sid_default",
+                                              "claude-3-5-sonnet")
     assert sessions.get("u1:r1").model_name == "claude-3-5-sonnet"
 
 
 @pytest.mark.asyncio
-async def test_handle_message_default_agent_model_failure_notifies_user(tmp_path):
+async def test_handle_message_default_agent_model_failure_notifies_user(
+        tmp_path):
     client = MagicMock()
     client.create_session = AsyncMock(return_value="sid_fail")
     client.set_model = AsyncMock(side_effect=RuntimeError("model unavailable"))
@@ -560,8 +563,7 @@ async def test_handle_message_default_agent_model_failure_notifies_user(tmp_path
 
     client.prompt = ok_prompt
     _, api, _, _, sessions, _, pipeline = _make_pipeline(
-        tmp_path, client=client, goose_model="unavailable-model"
-    )
+        tmp_path, client=client, goose_model="unavailable-model")
 
     await pipeline.handle_message(
         {
@@ -575,12 +577,15 @@ async def test_handle_message_default_agent_model_failure_notifies_user(tmp_path
     )
     client.set_model.assert_awaited_once_with("sid_fail", "unavailable-model")
     posts = [c.args[1] for c in api.create_post.call_args_list]
-    assert any("Failed to apply model `unavailable-model`" in p for p in posts)
+    assert any(
+        "Failed to apply configured default model `unavailable-model`" in p and
+        "the agent's default model" in p for p in posts)
     assert sessions.get("u1:r1").model_name is None
 
 
 @pytest.mark.asyncio
-async def test_handle_message_staged_model_overrides_default_agent_model(tmp_path):
+async def test_handle_message_staged_model_overrides_default_agent_model(
+        tmp_path):
     client = MagicMock()
     client.create_session = AsyncMock(return_value="sid_staged")
     client.set_model = AsyncMock(return_value={})
@@ -589,9 +594,10 @@ async def test_handle_message_staged_model_overrides_default_agent_model(tmp_pat
         yield {"type": "final", "text": "ok"}
 
     client.prompt = ok_prompt
-    _, _, _, _, sessions, _, pipeline = _make_pipeline(
-        tmp_path, client=client, goose_model="default-model"
-    )
+    _, _, user_store, _, sessions, _, pipeline = _make_pipeline(
+        tmp_path, client=client, goose_model="default-model")
+    user_store.get_user_config = MagicMock(
+        side_effect=AssertionError("get_user_config should not be called"))
 
     sessions.stage_model("u1", "r1", "staged-custom-model")
     await pipeline.handle_message(
@@ -604,5 +610,128 @@ async def test_handle_message_staged_model_overrides_default_agent_model(tmp_pat
         None,
         "alice",
     )
-    client.set_model.assert_awaited_once_with("sid_staged", "staged-custom-model")
+    client.set_model.assert_awaited_once_with("sid_staged",
+                                              "staged-custom-model")
+    user_store.get_user_config.assert_not_called()
     assert sessions.get("u1:r1").model_name == "staged-custom-model"
+
+
+@pytest.mark.asyncio
+async def test_handle_message_skips_set_model_when_already_current(tmp_path):
+    client = MagicMock()
+    client.create_session = AsyncMock(return_value="sid_current")
+    client.set_model = AsyncMock(return_value={})
+    client.session_models = {
+        "sid_current": {
+            "current_model": "claude-3-5-sonnet",
+            "available_models": [],
+        }
+    }
+
+    async def ok_prompt(sid, text):
+        yield {"type": "final", "text": "ok"}
+
+    client.prompt = ok_prompt
+    _, _, _, _, sessions, _, pipeline = _make_pipeline(
+        tmp_path, client=client, goose_model="claude-3-5-sonnet")
+
+    await pipeline.handle_message(
+        {
+            "id": "r1",
+            "user_id": "u1",
+            "channel_id": "c1",
+            "message": "hello",
+        },
+        None,
+        "alice",
+    )
+    client.set_model.assert_not_awaited()
+    assert sessions.get("u1:r1").model_name == "claude-3-5-sonnet"
+
+
+@pytest.mark.asyncio
+async def test_handle_message_hermes_default_agent_model_applied(tmp_path):
+    client = MagicMock()
+    client.create_session = AsyncMock(return_value="sid_hermes")
+    client.set_model = AsyncMock(return_value={})
+
+    async def ok_prompt(sid, text):
+        yield {"type": "final", "text": "ok"}
+
+    client.prompt = ok_prompt
+    _, _, user_store, _, sessions, _, pipeline = _make_pipeline(
+        tmp_path, client=client, hermes_model="hermes-default-model")
+    user_store.set_default_agent("u1", "hermes")
+
+    await pipeline.handle_message(
+        {
+            "id": "r1",
+            "user_id": "u1",
+            "channel_id": "c1",
+            "message": "hello",
+        },
+        None,
+        "alice",
+    )
+    client.set_model.assert_awaited_once_with("sid_hermes",
+                                              "hermes-default-model")
+    assert sessions.get("u1:r1").model_name == "hermes-default-model"
+
+
+@pytest.mark.asyncio
+async def test_handle_message_per_user_config_model_overrides_global(tmp_path):
+    user_configs_dir = tmp_path / "user_configs"
+    user_configs_dir.mkdir()
+    (user_configs_dir /
+     "linux_alice.env").write_text("GOOSE_MODEL=alice-custom-model\n")
+
+    client = MagicMock()
+    client.create_session = AsyncMock(return_value="sid_user_override")
+    client.set_model = AsyncMock(return_value={})
+
+    async def ok_prompt(sid, text):
+        yield {"type": "final", "text": "ok"}
+
+    client.prompt = ok_prompt
+    _, _, _, _, sessions, _, pipeline = _make_pipeline(
+        tmp_path, client=client, goose_model="global-default-model")
+
+    await pipeline.handle_message(
+        {
+            "id": "r1",
+            "user_id": "u1",
+            "channel_id": "c1",
+            "message": "hello",
+        },
+        "linux_alice",
+        "alice",
+    )
+    client.set_model.assert_awaited_once_with("sid_user_override",
+                                              "alice-custom-model")
+    assert sessions.get("u1:r1").model_name == "alice-custom-model"
+
+
+@pytest.mark.asyncio
+async def test_handle_message_no_model_configured_skips_set_model(tmp_path):
+    client = MagicMock()
+    client.create_session = AsyncMock(return_value="sid_no_model")
+    client.set_model = AsyncMock(return_value={})
+
+    async def ok_prompt(sid, text):
+        yield {"type": "final", "text": "ok"}
+
+    client.prompt = ok_prompt
+    _, _, _, _, sessions, _, pipeline = _make_pipeline(tmp_path, client=client)
+
+    await pipeline.handle_message(
+        {
+            "id": "r1",
+            "user_id": "u1",
+            "channel_id": "c1",
+            "message": "hello",
+        },
+        None,
+        "alice",
+    )
+    client.set_model.assert_not_awaited()
+    assert sessions.get("u1:r1").model_name is None
