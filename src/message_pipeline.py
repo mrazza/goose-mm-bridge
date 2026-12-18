@@ -270,22 +270,29 @@ class MessagePipeline:
                         agent_name,
                         session_key,
                     )
-                    target_model = (session_data.model_name
-                                    if session_data else None)
+                    user_config = self.user_store.get_user_config(linux_user)
+                    is_staged = bool(session_data and session_data.model_name)
+                    target_model = (
+                        session_data.model_name
+                        if is_staged
+                        else user_config.get_agent_default_model(agent_name)
+                    )
                     actual_model = target_model
                     sid = await client.create_session()
                     if target_model:
                         try:
                             await client.set_model(sid, target_model)
                         except Exception as e:  # pylint: disable=broad-exception-caught
+                            model_desc = "staged model" if is_staged else "model"
                             logger.error(
-                                "Error applying staged model %s: %s",
+                                "Error applying %s %s: %s",
+                                model_desc,
                                 target_model,
                                 e,
                             )
                             await self.api.create_post(
                                 channel_id,
-                                f"⚠️ *Failed to apply staged model "
+                                f"⚠️ *Failed to apply {model_desc} "
                                 f"`{target_model}`: {e}. Falling back to "
                                 f"default model.*",
                                 root_id=root_id,
