@@ -270,20 +270,29 @@ class MessagePipeline:
                         agent_name,
                         session_key,
                     )
-                    user_config = self.user_store.get_user_config(linux_user)
-                    is_staged = bool(session_data and session_data.model_name)
-                    target_model = (
-                        session_data.model_name
-                        if is_staged
-                        else user_config.get_agent_default_model(agent_name)
-                    )
+                    if session_data and session_data.model_name:
+                        is_staged = True
+                        target_model = session_data.model_name
+                    else:
+                        is_staged = False
+                        user_config = self.user_store.get_user_config(
+                            linux_user)
+                        target_model = user_config.get_agent_default_model(
+                            agent_name)
                     actual_model = target_model
                     sid = await client.create_session()
-                    if target_model:
+                    session_models = getattr(client, "session_models", None)
+                    session_model_info = (session_models.get(sid) if isinstance(
+                        session_models, dict) else None)
+                    current_model = (session_model_info.get("current_model")
+                                     if isinstance(session_model_info, dict)
+                                     else None)
+                    if target_model and current_model != target_model:
                         try:
                             await client.set_model(sid, target_model)
                         except Exception as e:  # pylint: disable=broad-exception-caught
-                            model_desc = "staged model" if is_staged else "model"
+                            model_desc = ("staged model" if is_staged else
+                                          "configured default model")
                             logger.error(
                                 "Error applying %s %s: %s",
                                 model_desc,
@@ -294,7 +303,7 @@ class MessagePipeline:
                                 channel_id,
                                 f"⚠️ *Failed to apply {model_desc} "
                                 f"`{target_model}`: {e}. Falling back to "
-                                f"default model.*",
+                                f"the agent's default model.*",
                                 root_id=root_id,
                             )
                             actual_model = None
