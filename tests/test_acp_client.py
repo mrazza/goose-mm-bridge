@@ -901,3 +901,262 @@ async def test_get_models_fallback(client):
 
     assert client.get_models("non_existent") == client.last_known_models
     assert client.get_models(None) == client.last_known_models
+
+
+@pytest.mark.asyncio
+async def test_read_stdout_permission_request_avoids_id_collision_and_non_blocking(
+        client):
+    loop = asyncio.get_running_loop()
+    bridge_future = loop.create_future()
+    client.pending_requests = {1: bridge_future}
+    client.session_queues["s1"] = asyncio.Queue()
+
+    gate = asyncio.Event()
+    written = []
+
+    async def slow_handler(session_id, req_id, params):
+        await gate.wait()
+        return {"outcome": "selected", "optionId": "allow_once"}
+
+    client.permission_handler = slow_handler
+    mock_stdin = MagicMock()
+    mock_stdin.write = MagicMock(
+        side_effect=lambda data: written.append(json.loads(data.decode())))
+    mock_stdin.drain = AsyncMock()
+
+    perm_line = json.dumps({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "session/request_permission",
+        "params": {
+            "sessionId": "s1",
+            "options": [{
+                "optionId": "allow_once",
+                "kind": "allow_once"
+            }],
+        },
+    }) + "\n"
+    update_line = json.dumps({
+        "method": "session/update",
+        "params": {
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "agent_thinking_chunk",
+                "thinking": "still streaming",
+            },
+        },
+    }) + "\n"
+    resp_line = json.dumps({"jsonrpc": "2.0", "id": 1, "result": "ok"}) + "\n"
+
+    mock_stdout = MagicMock()
+    mock_stdout.readline = AsyncMock(side_effect=[
+        perm_line.encode(),
+        update_line.encode(),
+        resp_line.encode(),
+        b"",
+    ])
+    mock_stdout.at_eof = MagicMock(
+        side_effect=[False, False, False, False, True])
+
+    client.process = MagicMock()
+    client.process.stdin = mock_stdin
+    client.process.stdout = mock_stdout
+
+    # Run _read_stdout; keep EOF from cancelling our in-flight permission task
+    with patch.object(client, '_cancel_permission_tasks'):
+        await client._read_stdout()
+
+    # Streaming update arrived while permission handler was blocked
+    assert not client.session_queues["s1"].empty()
+    # Bridge RPC id=1 was NOT resolved by agent's permission request id=1
+    assert bridge_future.done()
+    assert bridge_future.result() == {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": "ok",
+    }
+
+    # Release handler and verify response frame
+    gate.set()
+    await asyncio.sleep(0.05)
+    assert written == [{
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+            "outcome": {
+                "outcome": "selected",
+                "optionId": "allow_once",
+            }
+        },
+    }]
+
+
+@pytest.mark.asyncio
+async def test_read_stdout_unknown_agent_rpc_logs_and_replies_32601(
+        client, caplog):
+    loop = asyncio.get_running_loop()
+    bridge_future = loop.create_future()
+    client.pending_requests = {2: bridge_future}
+
+    written = []
+    mock_stdin = MagicMock()
+    mock_stdin.write = MagicMock(
+        side_effect=lambda data: written.append(json.loads(data.decode())))
+    mock_stdin.drain = AsyncMock()
+
+    unknown_line = json.dumps({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "fs/read_text_file",
+        "params": {
+            "path": "/etc/hosts"
+        },
+    }) + "\n"
+    mock_stdout = MagicMock()
+    mock_stdout.readline = AsyncMock(side_effect=[unknown_line.encode(), b""])
+    mock_stdout.at_eof = MagicMock(side_effect=[False, False, True])
+
+    client.process = MagicMock()
+    client.process.stdin = mock_stdin
+    client.process.stdout = mock_stdout
+
+    await client._read_stdout()
+    await asyncio.sleep(0.02)
+
+    assert "fs/read_text_file" in caplog.text
+    assert written == [{
+        "jsonrpc": "2.0",
+        "id": 2,
+        "error": {
+            "code": -32601,
+            "message": "Method not found: fs/read_text_file",
+        },
+    }]
+    # Bridge future was failed by EOF, NOT resolved by agent's colliding id=2
+    with pytest.raises(RuntimeError, match="stdout closed"):
+        bridge_future.result()
+
+
+@pytest.mark.asyncio
+async def test_write_json_serializes_concurrent_writes(client):
+    active = [0]
+    max_active = [0]
+    lines = []
+
+    mock_stdin = MagicMock()
+    mock_stdin.write = MagicMock(
+        side_effect=lambda data: lines.append(data.decode()))
+
+    async def slow_drain():
+        active[0] += 1
+        max_active[0] = max(max_active[0], active[0])
+        await asyncio.sleep(0.02)
+        active[0] -= 1
+
+    mock_stdin.drain = AsyncMock(side_effect=slow_drain)
+    client.process = MagicMock()
+    client.process.stdin = mock_stdin
+
+    await asyncio.gather(
+        client._write_json({"id": 1}),
+        client._write_json({"id": 2}),
+        client._write_json({"id": 3}),
+    )
+    assert max_active[0] == 1
+    assert len(lines) == 3
+
+
+@pytest.mark.asyncio
+async def test_prompt_watchdog_pauses_while_permission_pending(client):
+    session_id = "s1"
+    client.session_queues[session_id] = asyncio.Queue()
+    client.config.rpc_timeout = 0.08
+    client._pending_permissions[session_id] = 1
+
+    mock_process = MagicMock()
+    mock_process.returncode = None
+    client.process = mock_process
+
+    res_future = asyncio.Future()
+
+    async def mock_send_request(*args, **kwargs):
+        await asyncio.sleep(0.16)
+        client._pending_permissions.pop(session_id, None)
+        res_future.set_result({"result": {"stopReason": "complete"}})
+        return await res_future
+
+    with patch.object(client, 'send_request', side_effect=mock_send_request):
+        updates = [u async for u in client.prompt(session_id, "hi")]
+    assert updates[-1] == {"type": "final", "text": ""}
+    assert client._healthy is True
+
+
+@pytest.mark.asyncio
+async def test_read_stdout_eof_and_terminate_cancel_permission_tasks(client):
+    cancelled = []
+
+    async def waiting_handler(session_id, req_id, params):
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            cancelled.append(req_id)
+            raise
+        return {"outcome": "cancelled"}
+
+    client.permission_handler = waiting_handler
+    client._spawn_permission_task(99, {"sessionId": "s1"})
+    await asyncio.sleep(0.01)
+    assert client._pending_permissions["s1"] == 1
+
+    client.process = MagicMock()
+    client.process.returncode = 0
+    await client.terminate(timeout=0.01)
+    await asyncio.sleep(0.01)
+    assert cancelled == [99]
+    assert client._pending_permissions == {}
+
+
+@pytest.mark.asyncio
+async def test_create_session_applies_acp_session_mode_and_tolerates_errors(
+        client, caplog):
+    client.config.acp_session_mode = "dont_ask"
+    with patch.object(client, 'ensure_running', new_callable=AsyncMock), \
+         patch.object(client, 'send_request', new_callable=AsyncMock) as mock_req:
+        mock_req.side_effect = [
+            {
+                "result": {
+                    "sessionId": "sid_mode_ok"
+                }
+            },
+            {
+                "result": {}
+            },
+        ]
+        sid = await client.create_session()
+        assert sid == "sid_mode_ok"
+        assert mock_req.await_args_list[1].args == (
+            "session/set_mode",
+            {
+                "sessionId": "sid_mode_ok",
+                "modeId": "dont_ask"
+            },
+        )
+
+    # Error from session/set_mode logs warning and still returns sessionId
+    with patch.object(client, 'ensure_running', new_callable=AsyncMock), \
+         patch.object(client, 'send_request', new_callable=AsyncMock) as mock_req:
+        mock_req.side_effect = [
+            {
+                "result": {
+                    "sessionId": "sid_mode_err"
+                }
+            },
+            {
+                "error": {
+                    "message": "unsupported"
+                }
+            },
+        ]
+        sid2 = await client.create_session()
+        assert sid2 == "sid_mode_err"
+        assert "Failed to set ACP session mode 'dont_ask'" in caplog.text

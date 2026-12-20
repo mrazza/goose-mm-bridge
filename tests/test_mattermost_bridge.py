@@ -257,3 +257,46 @@ async def test_run_keyboard_interrupt_cleans_up_even_if_termination_errors(
 
     assert bg_task.cancelled()
     client.terminate.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_poll_once_only_polls_reactions_when_permissions_pending(
+        config, mock_api):
+    bridge = MattermostBridge(api=mock_api, config=config)
+    mock_api.get_reactions = AsyncMock(return_value=[])
+    bridge.sessions.activate(
+        "u1",
+        "r1",
+        "sid_1",
+        None,
+        "goose",
+        None,
+        channel_id="chan_1",
+    )
+
+    with patch("asyncio.sleep", new_callable=AsyncMock):
+        await bridge._poll_once()
+    mock_api.get_reactions.assert_not_awaited()
+
+    task = asyncio.create_task(
+        bridge.permission_broker.handle_request(
+            "sid_1",
+            1,
+            {
+                "options": [{
+                    "optionId": "allow_once",
+                    "kind": "allow_once"
+                }],
+                "toolCall": {
+                    "title": "write_file"
+                },
+            },
+        ))
+    await asyncio.sleep(0.02)
+
+    with patch("asyncio.sleep", new_callable=AsyncMock):
+        await bridge._poll_once()
+    mock_api.get_reactions.assert_awaited_once_with("post_1")
+
+    await bridge.graceful_shutdown()
+    assert await task == {"outcome": "cancelled"}

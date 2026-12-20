@@ -37,8 +37,45 @@ def _parse_json_list(value: str) -> List[dict]:
         return []
 
 
+VALID_PERMISSION_MODES = ("prompt", "auto_approve", "deny")
+
+
 def _parse_url(value: str) -> str:
     return value.strip().rstrip("/")
+
+
+def _parse_optional_str(value: str) -> Optional[str]:
+    stripped = value.strip()
+    return stripped if stripped else None
+
+
+def _parse_permission_mode(value: str) -> str:
+    normalized = value.strip().lower()
+    if normalized in VALID_PERMISSION_MODES:
+        return normalized
+    logger.warning(
+        "Invalid PERMISSION_MODE '%s'; falling back to 'prompt'",
+        value,
+    )
+    return "prompt"
+
+
+def _parse_permission_timeout(value: str) -> int:
+    try:
+        timeout = int(value.strip())
+    except ValueError:
+        logger.warning(
+            "Invalid PERMISSION_TIMEOUT '%s'; falling back to 300",
+            value,
+        )
+        return 300
+    if timeout <= 0:
+        logger.warning(
+            "Invalid PERMISSION_TIMEOUT '%s'; falling back to 300",
+            value,
+        )
+        return 300
+    return timeout
 
 
 @dataclass(frozen=True)
@@ -168,6 +205,12 @@ ENV_SPECS: Tuple[EnvFieldSpec, ...] = (
                  _parse_optional_list,
                  None,
                  resolve_when_none=True),
+    EnvFieldSpec("permission_mode", ("PERMISSION_MODE",),
+                 _parse_permission_mode, "prompt"),
+    EnvFieldSpec("permission_timeout", ("PERMISSION_TIMEOUT",),
+                 _parse_permission_timeout, 300),
+    EnvFieldSpec("acp_session_mode", ("ACP_SESSION_MODE",), _parse_optional_str,
+                 None),
 )
 
 _SPEC_BY_FIELD: Dict[str, EnvFieldSpec] = {
@@ -270,6 +313,10 @@ class Config:
         default_factory=_env("allow_model_control"))
     model_control_users: Optional[List[str]] = field(
         default_factory=_env("model_control_users"))
+    permission_mode: str = field(default_factory=_env("permission_mode"))
+    permission_timeout: int = field(default_factory=_env("permission_timeout"))
+    acp_session_mode: Optional[str] = field(
+        default_factory=_env("acp_session_mode"))
     agents: Optional[Dict[str, Any]] = None
 
     def __post_init__(self):

@@ -14,6 +14,11 @@ async def handle_stop(ctx: CommandContext) -> CommandResult:
     session = ctx.sessions.get(ctx.session_key)
     if session is not None and session.acp_session_id is not None:
         logger.info("Interruption requested for %s", ctx.session_key)
+        if ctx.permission_broker is not None:
+            await ctx.permission_broker.cancel_session(
+                session.acp_session_id,
+                reason="Stopped by user",
+            )
         linux_user = session.linux_user or ctx.effective.linux_user
         agent_name = session.agent_name or ctx.config.default_agent
         client = ctx.agent_pool.find_client(linux_user, agent_name)

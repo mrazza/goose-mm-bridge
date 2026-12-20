@@ -191,3 +191,34 @@ async def test_close_all_cancels_tasks_and_closes_all_sessions():
     assert len(manager.sessions) == 0
     assert len(manager.locks) == 0
     assert client.close_session.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_session_channel_id_lookup_and_permission_broker_cancel():
+    config = Config(mattermost_url="example.com", mattermost_token="token")
+    client = MagicMock()
+    client.close_session = AsyncMock()
+    pool = AgentClientPool(config, client_factory=lambda u, a: client)
+    pool.get_or_create("linux_a", "hermes")
+    broker = MagicMock()
+    broker.cancel_session = AsyncMock(return_value=1)
+    manager = SessionManager(config, pool, permission_broker=broker)
+
+    session = manager.activate(
+        "u1",
+        "r1",
+        "acp_sid_xyz",
+        "linux_a",
+        "hermes",
+        None,
+        channel_id="chan_42",
+    )
+    assert session.channel_id == "chan_42"
+    assert manager.find_by_acp_session_id("acp_sid_xyz") is session
+    assert manager.find_by_acp_session_id("missing") is None
+
+    await manager.close_session("u1:r1", await_rpc=True)
+    broker.cancel_session.assert_awaited_once_with(
+        "acp_sid_xyz",
+        reason="Session closed",
+    )

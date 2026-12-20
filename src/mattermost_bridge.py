@@ -9,6 +9,7 @@ from config import default_config
 from logging_config import get_logger
 from mattermost_api import MattermostAPI
 from message_pipeline import MessagePipeline
+from permissions import PermissionBroker
 from sessions import SessionManager
 from streaming import MattermostStreamRenderer
 from user_store import UserStore
@@ -33,9 +34,22 @@ class MattermostBridge:
                                           ttl=CACHE_TTL,
                                           debug=self.config.debug)
         self.user_store = UserStore(self.config, self.api)
-        self.agent_pool = AgentClientPool(self.config,
-                                          client_factory=agent_client_factory)
-        self.sessions = SessionManager(self.config, self.agent_pool)
+        self.permission_broker = PermissionBroker(
+            config=self.config,
+            api=self.api,
+            user_store=self.user_store,
+        )
+        self.agent_pool = AgentClientPool(
+            self.config,
+            client_factory=agent_client_factory,
+            permission_handler=self.permission_broker.handle_request,
+        )
+        self.sessions = SessionManager(
+            self.config,
+            self.agent_pool,
+            permission_broker=self.permission_broker,
+        )
+        self.permission_broker.set_sessions(self.sessions)
         self.renderer = MattermostStreamRenderer(self.api, self.config)
         self.commands = create_default_registry()
         self.background_tasks: Set[asyncio.Task] = set()
@@ -49,6 +63,7 @@ class MattermostBridge:
             commands=self.commands,
             background_tasks=self.background_tasks,
             shutdown_callback=self.graceful_shutdown,
+            permission_broker=self.permission_broker,
         )
 
         self.last_since = int(time.time() * 1000)
@@ -70,6 +85,7 @@ class MattermostBridge:
         self.bot_mention = f"@{self.bot_username}"
         self.pipeline.set_bot_identity(self.bot_id, self.bot_username,
                                        self.bot_mention)
+        self.permission_broker.set_bot_id(self.bot_id)
         logger.info("Connected as %s (%s)", self.bot_username, self.bot_id)
 
         user_mapping = self.user_store.get_user_mapping()
@@ -84,6 +100,7 @@ class MattermostBridge:
     async def graceful_shutdown(self) -> None:
         """Gracefully cancels prompts, closes sessions, and drains tasks."""
         self.is_shutting_down = True
+        await self.permission_broker.cancel_all(reason="Bridge shutting down")
         await self.sessions.close_all()
         await self.agent_pool.terminate_all()
 
@@ -130,6 +147,7 @@ class MattermostBridge:
             new_since = await self._poll_channel(cid, channel_map, new_since)
 
         if not self.is_shutting_down:
+            await self.permission_broker.poll_reactions()
             await self.sessions.prune_if_needed()
             self.last_since = new_since
             await asyncio.sleep(self.config.poll_interval)
@@ -154,6 +172,8 @@ class MattermostBridge:
             pass
         finally:
             logger.info("Shutting down bridge...")
+            await self.permission_broker.cancel_all(
+                reason="Bridge shutting down")
             for task in list(self.background_tasks):
                 task.cancel()
             if self.background_tasks:

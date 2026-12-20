@@ -336,3 +336,50 @@ async def test_impersonated_stop_and_context_route_to_target_session(tmp_path):
         agent_pool=pool,
     ) is True
     client.cancel_prompt.assert_awaited_once_with("sid_target")
+
+
+@pytest.mark.asyncio
+async def test_stop_command_cancels_pending_permissions_first(tmp_path):
+    config, api, user_store, sessions, pool, client, registry = _make_harness(
+        tmp_path)
+    pool.get_or_create("linux_alice", "hermes")
+    sessions.activate("alice_id", "root_1", "acp_sid_1", "linux_alice",
+                      "hermes", None)
+    order = []
+    broker = MagicMock()
+
+    async def cancel_session(sid, reason=None):
+        order.append(("perm", sid, reason))
+        return 1
+
+    async def cancel_prompt(sid):
+        order.append(("prompt", sid))
+        return True
+
+    broker.cancel_session = AsyncMock(side_effect=cancel_session)
+    client.cancel_prompt = AsyncMock(side_effect=cancel_prompt)
+
+    handled = await registry.dispatch(
+        registry.parse("!stop", "@bot"),
+        post={
+            "id": "p2",
+            "root_id": "root_1",
+            "user_id": "alice_id",
+            "channel_id": "c1",
+            "message": "!stop",
+        },
+        is_dm=False,
+        is_mentioned=False,
+        root_id="root_1",
+        config=config,
+        api=api,
+        user_store=user_store,
+        sessions=sessions,
+        agent_pool=pool,
+        permission_broker=broker,
+    )
+    assert handled is True
+    assert order == [
+        ("perm", "acp_sid_1", "Stopped by user"),
+        ("prompt", "acp_sid_1"),
+    ]

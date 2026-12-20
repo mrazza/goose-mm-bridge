@@ -7,6 +7,7 @@ from commands.models import CommandContext
 from commands.models import CommandInvocation
 from commands.models import CommandResult
 from commands.models import CommandSpec
+from commands.permission_cmds import PERMISSION_COMMAND_SPECS
 from commands.registry import CommandRegistry
 from commands.registry import handle_help
 from commands.session_cmds import SESSION_COMMAND_SPECS
@@ -27,6 +28,7 @@ def create_default_registry() -> CommandRegistry:
         ))
     for spec in (
             *SESSION_COMMAND_SPECS,
+            *PERMISSION_COMMAND_SPECS,
             *AGENT_COMMAND_SPECS,
             *MODEL_COMMAND_SPECS,
             *ADMIN_COMMAND_SPECS,
