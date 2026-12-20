@@ -1071,17 +1071,26 @@ async def test_prompt_watchdog_pauses_while_permission_pending(client):
     session_id = "s1"
     client.session_queues[session_id] = asyncio.Queue()
     client.config.rpc_timeout = 0.08
-    client._pending_permissions[session_id] = 1
+    blocker = asyncio.Event()
 
-    mock_process = MagicMock()
-    mock_process.returncode = None
-    client.process = mock_process
+    async def blocked_handler(sid, req_id, params):
+        await blocker.wait()
+        return {"outcome": "cancelled"}
+
+    client.permission_handler = blocked_handler
+    client._spawn_permission_task(1, {"sessionId": session_id})
+    client.process = MagicMock()
+    client.process.returncode = None
+    client.process.stdin = MagicMock()
+    client.process.stdin.write = MagicMock()
+    client.process.stdin.drain = AsyncMock()
 
     res_future = asyncio.Future()
 
     async def mock_send_request(*args, **kwargs):
         await asyncio.sleep(0.16)
-        client._pending_permissions.pop(session_id, None)
+        blocker.set()
+        await asyncio.sleep(0.02)
         res_future.set_result({"result": {"stopReason": "complete"}})
         return await res_future
 
@@ -1089,6 +1098,7 @@ async def test_prompt_watchdog_pauses_while_permission_pending(client):
         updates = [u async for u in client.prompt(session_id, "hi")]
     assert updates[-1] == {"type": "final", "text": ""}
     assert client._healthy is True
+    assert not client._has_pending_permissions(session_id)
 
 
 @pytest.mark.asyncio
@@ -1106,14 +1116,81 @@ async def test_read_stdout_eof_and_terminate_cancel_permission_tasks(client):
     client.permission_handler = waiting_handler
     client._spawn_permission_task(99, {"sessionId": "s1"})
     await asyncio.sleep(0.01)
-    assert client._pending_permissions["s1"] == 1
+    assert client._has_pending_permissions("s1")
 
     client.process = MagicMock()
     client.process.returncode = 0
     await client.terminate(timeout=0.01)
     await asyncio.sleep(0.01)
     assert cancelled == [99]
-    assert client._pending_permissions == {}
+    assert not client._has_pending_permissions("s1")
+
+
+@pytest.mark.asyncio
+async def test_cancel_and_respawn_permission_task_preserves_watchdog_pause(
+        client):
+    started_a = asyncio.Event()
+    started_b = asyncio.Event()
+    release_b = asyncio.Event()
+
+    async def handler(session_id, req_id, params):
+        if req_id == 1:
+            started_a.set()
+            await asyncio.sleep(10)
+        else:
+            started_b.set()
+            await release_b.wait()
+        return {"outcome": "cancelled"}
+
+    client.permission_handler = handler
+    client.process = MagicMock()
+    client.process.stdin = MagicMock()
+    client.process.stdin.write = MagicMock()
+    client.process.stdin.drain = AsyncMock()
+
+    client._spawn_permission_task(1, {"sessionId": "s1"})
+    await started_a.wait()
+    client._cancel_permission_tasks("s1")
+    client._spawn_permission_task(2, {"sessionId": "s1"})
+    await started_b.wait()
+
+    # After cancelled task A finishes unwinding, task B must stay tracked
+    await asyncio.sleep(0.02)
+    assert client._has_pending_permissions("s1") is True
+
+    release_b.set()
+    await asyncio.sleep(0.02)
+    assert client._has_pending_permissions("s1") is False
+
+
+@pytest.mark.asyncio
+async def test_unknown_agent_rpc_tracks_and_discards_response_task(client):
+    gate = asyncio.Event()
+    written = []
+
+    async def gated_write(payload):
+        await gate.wait()
+        written.append(payload)
+
+    unknown_line = json.dumps({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "fs/write_text_file",
+    }) + "\n"
+    mock_stdout = MagicMock()
+    mock_stdout.readline = AsyncMock(side_effect=[unknown_line.encode(), b""])
+    mock_stdout.at_eof = MagicMock(side_effect=[False, False, True])
+    client.process = MagicMock()
+    client.process.stdout = mock_stdout
+
+    with patch.object(client, '_write_json', side_effect=gated_write):
+        await client._read_stdout()
+        await asyncio.sleep(0.01)
+        assert len(client._response_tasks) == 1
+        gate.set()
+        await asyncio.sleep(0.02)
+        assert len(client._response_tasks) == 0
+    assert written[0]["error"]["code"] == -32601
 
 
 @pytest.mark.asyncio
