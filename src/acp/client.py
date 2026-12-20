@@ -3,7 +3,7 @@ import json
 import os
 import sys
 import time
-from typing import Any, AsyncGenerator, Dict, Optional
+from typing import Any, AsyncGenerator, Awaitable, Callable, Dict, Optional, Set
 
 from acp.events import parse_update_chunk
 from acp.launcher import build_agent_launch_spec
@@ -23,6 +23,8 @@ class ACPClient:
         linux_user: Optional[str] = None,
         agent_name: Optional[str] = None,
         config=None,
+        permission_handler: Optional[Callable[[str, Any, dict],
+                                              Awaitable[dict]]] = None,
     ):
         self.linux_user = linux_user
         if linux_user and config:
@@ -31,6 +33,7 @@ class ACPClient:
             self.config = config or default_config
 
         self.agent_name = agent_name or self.config.default_agent
+        self.permission_handler = permission_handler
         self.process = None
         self.message_id = 1
         self.pending_requests: Dict[int, asyncio.Future] = {}
@@ -41,6 +44,9 @@ class ACPClient:
         self.last_id_used = 0
         self._healthy = True
         self._start_lock = asyncio.Lock()
+        self._stdin_lock = asyncio.Lock()
+        self._permission_tasks: Dict[str, Set[asyncio.Task]] = {}
+        self._pending_permissions: Dict[str, int] = {}
         self.context_usage: Dict[str, Dict[str, int]] = {}
         self.session_models: Dict[str, Dict[str, Any]] = {}
         self.last_known_models: Optional[Dict[str, Any]] = None
@@ -62,6 +68,7 @@ class ACPClient:
                                 RuntimeError(f"Agent '{self.agent_name}' ACP "
                                              f"process terminated"))
                     self.pending_requests.clear()
+                    self._cancel_permission_tasks()
                     self.session_queues.clear()
                     self.session_models.clear()
                     self.context_usage.clear()
@@ -146,23 +153,35 @@ class ACPClient:
                 if self.config.debug:
                     logger.debug("AGENT -> BRIDGE: %s", line_str)
                 res = json.loads(line_str)
+                method = res.get("method")
                 req_id = res.get("id")
 
-                if req_id is not None and req_id in self.pending_requests:
-                    if not self.pending_requests[req_id].done():
-                        self.pending_requests[req_id].set_result(res)
-                    del self.pending_requests[req_id]
-
-                if res.get("method") in [
-                        "session/prompt/next", "session/update"
-                ]:
+                if (method == "session/request_permission" and
+                        req_id is not None):
+                    self._spawn_permission_task(req_id, res.get("params") or {})
+                elif method in ["session/prompt/next", "session/update"]:
                     params = res.get("params", {})
                     session_id = params.get("sessionId")
                     if session_id and session_id in self.session_queues:
                         await self.session_queues[session_id].put(res)
+                elif method is not None and req_id is not None:
+                    logger.warning(
+                        "Unsupported agent RPC request '%s' (id=%s); "
+                        "replying with -32601",
+                        method,
+                        req_id,
+                    )
+                    asyncio.create_task(
+                        self._send_unsupported_method_response(req_id, method))
+                elif (method is None and req_id is not None and
+                      req_id in self.pending_requests):
+                    if not self.pending_requests[req_id].done():
+                        self.pending_requests[req_id].set_result(res)
+                    del self.pending_requests[req_id]
             except Exception as e:  # pylint: disable=broad-exception-caught
                 logger.error("Error parsing agent output: %s", e)
 
+        self._cancel_permission_tasks()
         for fut in list(self.pending_requests.values()):
             if not fut.done():
                 fut.set_exception(RuntimeError("Agent ACP stdout closed"))
@@ -180,6 +199,134 @@ class ACPClient:
             msg = line.decode().strip()
             if msg:
                 print(f"[AGENT-STDERR] {msg}", file=sys.stderr)
+
+    async def _write_json(self, payload: dict) -> None:
+        """Serializes and writes a single JSON-RPC frame to agent stdin."""
+        async with self._stdin_lock:
+            if self.process is None or self.process.stdin is None:
+                raise RuntimeError("Agent ACP process stdin is unavailable")
+            self.process.stdin.write((json.dumps(payload) + "\n").encode())
+            await self.process.stdin.drain()
+
+    async def _send_raw_response(
+        self,
+        req_id: Any,
+        *,
+        result: Optional[dict] = None,
+        error: Optional[dict] = None,
+    ) -> None:
+        """Sends a JSON-RPC response to an agent-initiated request."""
+        payload: Dict[str, Any] = {"jsonrpc": "2.0", "id": req_id}
+        if error is not None:
+            payload["error"] = error
+        else:
+            payload["result"] = result if result is not None else {}
+        if self.config.debug:
+            logger.debug("BRIDGE -> AGENT (RESP): %s", payload)
+        await self._write_json(payload)
+
+    async def _send_unsupported_method_response(
+        self,
+        req_id: Any,
+        method: str,
+    ) -> None:
+        try:
+            await self._send_raw_response(
+                req_id,
+                error={
+                    "code": -32601,
+                    "message": f"Method not found: {method}",
+                },
+            )
+        except Exception as err:  # pylint: disable=broad-exception-caught
+            if self.config.debug:
+                logger.debug(
+                    "Failed to send -32601 response for '%s' (id=%s): %s",
+                    method,
+                    req_id,
+                    err,
+                )
+
+    def _spawn_permission_task(self, req_id: Any, params: dict) -> None:
+        session_id = str(params.get("sessionId") or "")
+        self._pending_permissions[session_id] = (
+            self._pending_permissions.get(session_id, 0) + 1)
+        task = asyncio.create_task(
+            self._handle_permission_request(session_id, req_id, params))
+        tasks = self._permission_tasks.setdefault(session_id, set())
+        tasks.add(task)
+
+        def _cleanup_task(done_task: asyncio.Task) -> None:
+            bucket = self._permission_tasks.get(session_id)
+            if bucket is not None:
+                bucket.discard(done_task)
+                if not bucket:
+                    self._permission_tasks.pop(session_id, None)
+
+        task.add_done_callback(_cleanup_task)
+
+    async def _handle_permission_request(
+        self,
+        session_id: str,
+        req_id: Any,
+        params: dict,
+    ) -> None:
+        try:
+            if self.permission_handler is not None:
+                outcome = await self.permission_handler(
+                    session_id,
+                    req_id,
+                    params,
+                )
+            else:
+                outcome = {"outcome": "cancelled"}
+            if not isinstance(outcome, dict) or "outcome" not in outcome:
+                outcome = {"outcome": "cancelled"}
+            await self._send_raw_response(
+                req_id,
+                result={"outcome": outcome},
+            )
+        except Exception as err:  # pylint: disable=broad-exception-caught
+            logger.error(
+                "Error handling permission request (session=%s, id=%s): %s",
+                session_id,
+                req_id,
+                err,
+            )
+            try:
+                await self._send_raw_response(
+                    req_id,
+                    result={"outcome": {
+                        "outcome": "cancelled"
+                    }},
+                )
+            except Exception:  # pylint: disable=broad-exception-caught
+                pass
+        finally:
+            remaining = self._pending_permissions.get(session_id, 0) - 1
+            if remaining <= 0:
+                self._pending_permissions.pop(session_id, None)
+            else:
+                self._pending_permissions[session_id] = remaining
+
+    def _cancel_permission_tasks(
+        self,
+        session_id: Optional[str] = None,
+    ) -> None:
+        if session_id is None:
+            for tasks in list(self._permission_tasks.values()):
+                for task in list(tasks):
+                    if not task.done():
+                        task.cancel()
+            self._permission_tasks.clear()
+            self._pending_permissions.clear()
+            return
+
+        tasks = self._permission_tasks.pop(session_id, set())
+        for task in list(tasks):
+            if not task.done():
+                task.cancel()
+        self._pending_permissions.pop(session_id, None)
 
     async def _send_raw_request(
         self,
@@ -205,8 +352,7 @@ class ACPClient:
         self.pending_requests[req_id] = future
 
         try:
-            self.process.stdin.write((json.dumps(request) + "\n").encode())
-            await self.process.stdin.drain()
+            await self._write_json(request)
             return await future
         finally:
             self.pending_requests.pop(req_id, None)
@@ -223,8 +369,7 @@ class ACPClient:
         }
         if self.config.debug:
             logger.debug("BRIDGE -> AGENT (NOTIF): %s(%s)", method, params)
-        self.process.stdin.write((json.dumps(notification) + "\n").encode())
-        await self.process.stdin.drain()
+        await self._write_json(notification)
 
     async def send_request(
         self,
@@ -260,7 +405,7 @@ class ACPClient:
                     logger.error("Error terminating process: %s", e)
             raise
 
-    async def create_session(self) -> str:
+    async def create_session(self, mode: Optional[str] = None) -> str:
         """Creates a new session in the agent ACP."""
         await self.ensure_running()
 
@@ -285,7 +430,35 @@ class ACPClient:
             self.session_models[session_id] = dict(model_info)
             self.last_known_models = dict(model_info)
 
+        target_mode = (mode if mode is not None else getattr(
+            self.config, "acp_session_mode", None))
+        if target_mode:
+            try:
+                await self.set_mode(session_id, target_mode)
+            except Exception as e:  # pylint: disable=broad-exception-caught
+                logger.warning(
+                    "Failed to set ACP session mode '%s' on session %s "
+                    "(continuing): %s",
+                    target_mode,
+                    session_id,
+                    e,
+                )
+
         return session_id
+
+    async def set_mode(self, session_id: str, mode_id: str) -> dict:
+        """Sets the operating mode for a session in the agent ACP."""
+        await self.ensure_running()
+        res = await self.send_request(
+            "session/set_mode",
+            {
+                "sessionId": session_id,
+                "modeId": mode_id,
+            },
+        )
+        if "error" in res:
+            raise RuntimeError(f"Failed to set mode: {res['error']}")
+        return res.get("result", {})
 
     async def set_model(self, session_id: str, model_id: str) -> dict:
         """Sets the active model for a session in the agent ACP."""
@@ -343,6 +516,7 @@ class ACPClient:
                     logger.debug("Error cancelling prompt for %s: %s",
                                  session_id, e)
 
+        self._cancel_permission_tasks(session_id)
         self.session_queues.pop(session_id, None)
         self.session_models.pop(session_id, None)
         self.context_usage.pop(session_id, None)
@@ -355,6 +529,7 @@ class ACPClient:
 
     async def terminate(self, timeout: float = 3.0) -> None:
         """Terminates the ACP subprocess and clears all session state."""
+        self._cancel_permission_tasks()
         self.session_queues.clear()
         self.session_models.clear()
         self.context_usage.clear()
@@ -449,7 +624,9 @@ class ACPClient:
                     raise RuntimeError(
                         "Agent ACP process terminated during prompt")
 
-                if time.time() - last_activity > self.config.rpc_timeout:
+                if self._pending_permissions.get(session_id, 0) > 0:
+                    last_activity = time.time()
+                elif time.time() - last_activity > self.config.rpc_timeout:
                     logger.error("Request session/prompt timed out after %ss",
                                  self.config.rpc_timeout)
                     self._healthy = False

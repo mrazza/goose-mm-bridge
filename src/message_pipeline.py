@@ -101,6 +101,7 @@ class MessagePipeline:
         commands: CommandRegistry,
         background_tasks: Optional[Set[asyncio.Task]] = None,
         shutdown_callback: Optional[Callable[[], Awaitable[None]]] = None,
+        permission_broker: Optional[Any] = None,
     ):
         self.config = config
         self.api = api
@@ -112,6 +113,7 @@ class MessagePipeline:
         self.background_tasks = (background_tasks
                                  if background_tasks is not None else set())
         self.shutdown_callback = shutdown_callback
+        self.permission_broker = permission_broker
         self.bot_id: Optional[str] = None
         self.bot_username: Optional[str] = None
         self.bot_mention: Optional[str] = None
@@ -159,6 +161,7 @@ class MessagePipeline:
                 bot_id=self.bot_id,
                 bot_username=self.bot_username,
                 shutdown_callback=self.shutdown_callback,
+                permission_broker=self.permission_broker,
             )
             return
 
@@ -315,6 +318,7 @@ class MessagePipeline:
                         agent_name=agent_name,
                         model_name=actual_model,
                         had_catchup_hint=True,
+                        channel_id=channel_id,
                     )
                     is_new_session = True
                 else:
@@ -379,6 +383,7 @@ class MessagePipeline:
                         agent_name=agent_name,
                         model_name=prev_model,
                         had_catchup_hint=False,
+                        channel_id=channel_id,
                     )
                     retry_prompt = PromptBuilder.build_retry_prompt(
                         formatted_message, context_header)

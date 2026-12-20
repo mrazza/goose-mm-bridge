@@ -27,6 +27,7 @@ class ThreadSession:
     processed_count: int = 0
     had_catchup_hint: bool = False
     last_active_at: float = 0.0
+    channel_id: Optional[str] = None
 
 
 class SessionManager:
@@ -37,10 +38,12 @@ class SessionManager:
         config: Config,
         agent_pool: AgentClientPool,
         clock: Callable[[], float] = time.monotonic,
+        permission_broker: Optional[Any] = None,
     ):
         self.config = config
         self.agent_pool = agent_pool
         self._clock = clock
+        self.permission_broker = permission_broker
         self.sessions: OrderedDict[str, ThreadSession] = OrderedDict()
         self.locks: Dict[str, asyncio.Lock] = {}
         self.active_tasks: Dict[str, asyncio.Task] = {}
@@ -57,6 +60,16 @@ class SessionManager:
     def get(self, session_key: str) -> Optional[ThreadSession]:
         """Returns the ThreadSession for session_key if present."""
         return self.sessions.get(session_key)
+
+    def find_by_acp_session_id(
+        self,
+        acp_session_id: str,
+    ) -> Optional[ThreadSession]:
+        """Returns the ThreadSession matching acp_session_id if present."""
+        for session in self.sessions.values():
+            if session.acp_session_id == acp_session_id:
+                return session
+        return None
 
     def touch(self, session_key: str) -> Optional[ThreadSession]:
         """Marks a session as recently used for LRU ordering."""
@@ -142,6 +155,7 @@ class SessionManager:
         agent_name: str,
         model_name: Optional[str],
         had_catchup_hint: bool = True,
+        channel_id: Optional[str] = None,
     ) -> ThreadSession:
         """Stores or replaces an active ACP session for the thread."""
         session_key = get_session_key(user_id, root_id)
@@ -156,6 +170,7 @@ class SessionManager:
             processed_count=0,
             had_catchup_hint=had_catchup_hint,
             last_active_at=self._clock(),
+            channel_id=channel_id,
         )
         self.sessions[session_key] = session
         self.sessions.move_to_end(session_key)
@@ -216,6 +231,12 @@ class SessionManager:
         sid = session.acp_session_id
         if sid is None:
             return True
+
+        if self.permission_broker is not None:
+            await self.permission_broker.cancel_session(
+                sid,
+                reason="Session closed",
+            )
 
         client = self.agent_pool.find_client(session.linux_user,
                                              session.agent_name)

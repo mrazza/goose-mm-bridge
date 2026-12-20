@@ -126,6 +126,7 @@ class CommandRegistry:
         bot_id: Optional[str] = None,
         bot_username: Optional[str] = None,
         shutdown_callback: Optional[Callable[[], Awaitable[None]]] = None,
+        permission_broker: Optional[Any] = None,
     ) -> bool:
         """Validates scope/permissions and executes the command handler."""
         spec = self._triggers.get(invocation.trigger)
@@ -198,6 +199,7 @@ class CommandRegistry:
             bot_id=bot_id,
             bot_username=bot_username,
             shutdown_callback=shutdown_callback,
+            permission_broker=permission_broker,
         )
         result = await spec.handler(ctx)
         if result and result.reply:

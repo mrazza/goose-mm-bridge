@@ -311,3 +311,50 @@ def test_config_get_agent_default_model():
         config.user_env_vars = {"HERMES_MODEL": "user-hermes-override"}
         assert config.get_agent_default_model(
             "hermes") == "user-hermes-override"
+
+
+def test_config_permission_defaults_and_env(caplog):
+    with patch.dict(os.environ, {}, clear=True):
+        defaults = Config()
+        assert defaults.permission_mode == "prompt"
+        assert defaults.permission_timeout == 300
+        assert defaults.acp_session_mode is None
+
+    with patch.dict(
+            os.environ, {
+                "PERMISSION_MODE": "AUTO_APPROVE",
+                "PERMISSION_TIMEOUT": "120",
+                "ACP_SESSION_MODE": "dont_ask",
+            }):
+        cfg = Config()
+        assert cfg.permission_mode == "auto_approve"
+        assert cfg.permission_timeout == 120
+        assert cfg.acp_session_mode == "dont_ask"
+
+    # Invalid values log warnings and fall back safely
+    with patch.dict(os.environ, {
+            "PERMISSION_MODE": "auto-approve",
+            "PERMISSION_TIMEOUT": "-5",
+    }):
+        fallback = Config()
+        assert fallback.permission_mode == "prompt"
+        assert fallback.permission_timeout == 300
+        assert "Invalid PERMISSION_MODE" in caplog.text
+        assert "Invalid PERMISSION_TIMEOUT" in caplog.text
+
+
+def test_load_user_config_permission_overrides_and_clear_session_mode(tmp_path):
+    from config import load_user_config
+    user_dir = tmp_path / "user_configs"
+    user_dir.mkdir()
+    (user_dir / "alice.env").write_text("PERMISSION_MODE=deny\n"
+                                        "PERMISSION_TIMEOUT=60\n"
+                                        "ACP_SESSION_MODE=\n")
+
+    with patch.dict(os.environ, {"ACP_SESSION_MODE": "dont_ask"}):
+        base = Config(user_configs_dir=str(user_dir))
+        assert base.acp_session_mode == "dont_ask"
+        loaded = load_user_config("alice", base)
+        assert loaded.permission_mode == "deny"
+        assert loaded.permission_timeout == 60
+        assert loaded.acp_session_mode is None

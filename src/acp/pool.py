@@ -17,10 +17,16 @@ class AgentClientPool:
         self,
         config,
         client_factory: Optional[Callable[[Optional[str], str], Any]] = None,
+        permission_handler: Optional[Callable] = None,
     ):
         self.config = config
-        self.client_factory = client_factory or (
-            lambda user, agent: ACPClient(user, agent, config=self.config))
+        self.permission_handler = permission_handler
+        self.client_factory = client_factory or (lambda user, agent: ACPClient(
+            user,
+            agent,
+            config=self.config,
+            permission_handler=self.permission_handler,
+        ))
         self.clients: Dict[Tuple[Optional[str], str], Any] = {}
 
     def get(

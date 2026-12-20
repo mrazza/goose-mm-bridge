@@ -64,6 +64,7 @@ class CommandContext:
     bot_id: Optional[str] = None
     bot_username: Optional[str] = None
     shutdown_callback: Optional[Callable[[], Awaitable[None]]] = None
+    permission_broker: Optional[Any] = None
 
     async def reply(self, text: str) -> Optional[Dict[str, Any]]:
         """Posts a reply into the command's channel and thread."""

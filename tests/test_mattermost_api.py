@@ -344,3 +344,42 @@ async def test_request_passes_configured_timeout():
         await api.download_file("f1")
         assert mock_url.call_args.kwargs["timeout"] == 12
         assert mock_url.call_args.kwargs["context"] is api.ssl_context
+
+
+@pytest.mark.asyncio
+async def test_add_reaction_and_get_reactions(api):
+    import json
+    mock_add = MagicMock()
+    mock_add.read.return_value = b'{"user_id": "bot_id", "post_id": "p1", "emoji_name": "white_check_mark"}'
+    mock_add.__enter__.return_value = mock_add
+
+    with patch('urllib.request.urlopen', return_value=mock_add) as mock_url:
+        res = await api.add_reaction("bot_id", "p1", "white_check_mark")
+        assert res["emoji_name"] == "white_check_mark"
+        req = mock_url.call_args[0][0]
+        assert req.get_method() == "POST"
+        assert req.get_full_url() == "https://example.com:443/api/v4/reactions"
+        assert json.loads(req.data.decode()) == {
+            "user_id": "bot_id",
+            "post_id": "p1",
+            "emoji_name": "white_check_mark",
+        }
+
+    # Normal list response
+    mock_list = MagicMock()
+    mock_list.read.return_value = b'[{"user_id": "u1", "emoji_name": "x"}]'
+    mock_list.__enter__.return_value = mock_list
+    with patch('urllib.request.urlopen', return_value=mock_list) as mock_url:
+        reactions = await api.get_reactions("p1")
+        assert reactions == [{"user_id": "u1", "emoji_name": "x"}]
+        req = mock_url.call_args[0][0]
+        assert req.get_method() == "GET"
+        assert req.get_full_url(
+        ) == "https://example.com:443/api/v4/posts/p1/reactions"
+
+    # Mattermost returns JSON null when a post has zero reactions
+    mock_null = MagicMock()
+    mock_null.read.return_value = b'null'
+    mock_null.__enter__.return_value = mock_null
+    with patch('urllib.request.urlopen', return_value=mock_null):
+        assert await api.get_reactions("p1") == []

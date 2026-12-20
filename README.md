@@ -157,6 +157,9 @@ The bridge is configured via environment variables in the `.env` file:
 | `GOOSE_THINKING_TRACE` | When enabled, the agent's internal "thinking" steps are shown as message attachments. | `true` |
 | `GOOSE_THINKING_TRACE_SIMPLIFIED` | When enabled, shows a compact "Thinking... [Last action]" status instead of full attachments. | `true` |
 | `RPC_TIMEOUT` | Seconds to wait for Goose to respond before timing out. | `600` |
+| `PERMISSION_MODE` | How to handle ACP `session/request_permission` requests: `prompt`, `auto_approve`, or `deny`. Invalid values log a warning and fall back to `prompt`. | `prompt` |
+| `PERMISSION_TIMEOUT` | Seconds to wait for an approval/denial in `prompt` mode before cancelling. | `300` |
+| `ACP_SESSION_MODE` | Optional ACP `session/set_mode` value (e.g., `dont_ask`, `accept_edits`) sent after `session/new`. | (None) |
 | `REQUIRE_USER_MAPPING` | If `true`, only users explicitly listed in the mapping file can use the bot. | `false` |
 | `MAX_SESSIONS` | The maximum number of active thread contexts to keep before recycling. | `100` |
 | `MCP_ENABLED` | Enables the internal MCP server, allowing Goose to call Mattermost tools. | `true` |
@@ -194,6 +197,8 @@ Available commands:
 
 - **`!help`**: Shows available commands and usage instructions (administrators also see admin commands).
 - **`!stop`**: Immediately cancels the active prompt in the current thread (available to anyone).
+- **`!approve [id] [once|session|always]`**: Approves a pending tool permission request in the current thread (session owner or admin).
+- **`!deny [id] [always]`**: Denies a pending tool permission request in the current thread (session owner or admin).
 - **`!context`**: Displays context window usage for the current thread session, if available (available to anyone).
 - **`!agents`**: Lists all available configured agents (e.g., `goose`, `hermes`), indicating which one is active in the current thread and which one is your persistent default.
 - **`!agent <name>`**: Switches the agent used for the current conversation thread to `<name>`. If `<name>` is omitted, shows the active agent for the current thread.

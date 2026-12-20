@@ -183,6 +183,28 @@ class MattermostAPI:
             data["props"] = props
         return await self._request(f"/posts/{post_id}", data=data, method="PUT")
 
+    async def add_reaction(
+        self,
+        user_id: str,
+        post_id: str,
+        emoji_name: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Adds an emoji reaction to a Mattermost post."""
+        return await self._request(
+            "/reactions",
+            data={
+                "user_id": user_id,
+                "post_id": post_id,
+                "emoji_name": emoji_name,
+            },
+            method="POST",
+        )
+
+    async def get_reactions(self, post_id: str) -> list:
+        """Returns all emoji reactions for a Mattermost post."""
+        res = await self._request(f"/posts/{post_id}/reactions")
+        return res if isinstance(res, list) else []
+
     async def get_file_info(self, file_id: str) -> Optional[Dict[str, Any]]:
         """Get metadata for a file."""
         return await self._request(f"/files/{file_id}/info")
