@@ -298,5 +298,16 @@ async def test_poll_once_only_polls_reactions_when_permissions_pending(
         await bridge._poll_once()
     mock_api.get_reactions.assert_awaited_once_with("post_1")
 
+    # Shutdown drains handler task so final card update finishes before return
+    updated_messages = []
+
+    async def slow_update(post_id, message, **kwargs):
+        await asyncio.sleep(0.05)
+        updated_messages.append((post_id, message))
+        return {"id": post_id}
+
+    mock_api.update_post = AsyncMock(side_effect=slow_update)
     await bridge.graceful_shutdown()
+    assert len(updated_messages) == 1
+    assert "Bridge shutting down" in updated_messages[0][1]
     assert await task == {"outcome": "cancelled"}

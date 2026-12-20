@@ -579,3 +579,99 @@ async def test_prompt_timeout_cancel_session_and_disconnect(tmp_path):
         await task3
     assert not broker3.has_pending()
     assert "agent disconnected" in api3.update_post.call_args[0][1]
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_create_post_and_seed_reactions_cleans_up(tmp_path):
+    # 1. Cancel while create_post() is in flight -> no leak, no update_post
+    _, api1, _, _, broker1 = _make_broker(tmp_path)
+    started_post = asyncio.Event()
+    never = asyncio.Event()
+
+    async def slow_create_post(*args, **kwargs):
+        started_post.set()
+        await never.wait()
+
+    api1.create_post = AsyncMock(side_effect=slow_create_post)
+    task1 = asyncio.create_task(
+        broker1.handle_request(
+            "acp_sid_1",
+            101,
+            {
+                "options": HERMES_OPTIONS,
+                "toolCall": {
+                    "title": "cancel_in_create"
+                }
+            },
+        ))
+    await started_post.wait()
+    assert broker1.has_pending()
+    task1.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task1
+    assert not broker1.has_pending()
+    assert broker1._by_post_id == {}
+    api1.update_post.assert_not_awaited()
+
+    # 2. Cancel while _seed_reactions() is in flight -> cleans up & edits card
+    _, api2, _, _, broker2 = _make_broker(tmp_path)
+    started_seed = asyncio.Event()
+    seeded = []
+
+    async def slow_add_reaction(user_id, post_id, emoji):
+        seeded.append(emoji)
+        started_seed.set()
+        await never.wait()
+
+    api2.add_reaction = AsyncMock(side_effect=slow_add_reaction)
+    task2 = asyncio.create_task(
+        broker2.handle_request(
+            "acp_sid_1",
+            102,
+            {
+                "options": HERMES_OPTIONS,
+                "toolCall": {
+                    "title": "cancel_in_seed"
+                }
+            },
+        ))
+    await started_seed.wait()
+    task2.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task2
+    assert not broker2.has_pending()
+    assert broker2._by_post_id == {}
+    assert seeded == ["white_check_mark"]
+    assert "agent disconnected" in api2.update_post.call_args[0][1]
+
+
+@pytest.mark.asyncio
+async def test_cancel_all_drains_with_timeout(tmp_path):
+    _, api, _, _, broker = _make_broker(tmp_path)
+    never = asyncio.Event()
+
+    async def hung_update(*args, **kwargs):
+        await never.wait()
+
+    api.update_post = AsyncMock(side_effect=hung_update)
+    task = asyncio.create_task(
+        broker.handle_request(
+            "acp_sid_1",
+            201,
+            {
+                "options": HERMES_OPTIONS,
+                "toolCall": {
+                    "title": "hung_update_op"
+                }
+            },
+        ))
+    await asyncio.sleep(0.02)
+    cancelled = await broker.cancel_all(
+        reason="Bridge shutting down",
+        drain_timeout=0.05,
+    )
+    assert cancelled == 1
+    assert not broker.has_pending()
+    assert not task.done()
+    task.cancel()
+    assert await task == {"outcome": "cancelled"}

@@ -377,6 +377,7 @@ class PermissionBroker:
         self._next_id = 1
         self._pending: Dict[str, PendingPermission] = {}
         self._by_post_id: Dict[str, PendingPermission] = {}
+        self._active_handlers: Set[asyncio.Task] = set()
         self.bot_id: Optional[str] = None
 
     def set_bot_id(self, bot_id: Optional[str]) -> None:
@@ -428,10 +429,16 @@ class PermissionBroker:
         pending.future.set_result(outcome)
         return True
 
-    async def _seed_reactions(self, post_id: str) -> None:
+    async def _seed_reactions(
+        self,
+        post_id: str,
+        pending: PendingPermission,
+    ) -> None:
         if not self.bot_id or not hasattr(self.api, "add_reaction"):
             return
         for emoji in SEED_EMOJIS:
+            if pending.future.done():
+                break
             try:
                 await self.api.add_reaction(self.bot_id, post_id, emoji)
             except Exception as err:  # pylint: disable=broad-exception-caught
@@ -532,6 +539,9 @@ class PermissionBroker:
             created_at=now,
             expires_at=now + timeout,
         )
+        current_task = asyncio.current_task()
+        if current_task is not None:
+            self._active_handlers.add(current_task)
         self._pending[request_id] = pending
 
         card_text = format_permission_card(
@@ -541,36 +551,37 @@ class PermissionBroker:
             options,
             timeout,
         )
-        try:
-            post = await self.api.create_post(
-                session.channel_id,
-                card_text,
-                root_id=session.root_id,
-            )
-        except Exception as err:  # pylint: disable=broad-exception-caught
-            logger.error("Failed to post permission card #%s: %s", request_id,
-                         err)
-            self._remove_pending(pending)
-            return dict(CANCELLED_OUTCOME)
-
-        if not post or not post.get("id"):
-            logger.warning(
-                "Empty post response for permission card #%s; cancelling",
-                request_id,
-            )
-            self._remove_pending(pending)
-            return dict(CANCELLED_OUTCOME)
-
-        pending.prompt_post_id = post["id"]
-        self._by_post_id[post["id"]] = pending
-        await self._seed_reactions(post["id"])
-
         cancelled_externally = False
+        outcome: Dict[str, Any] = dict(CANCELLED_OUTCOME)
         try:
-            outcome = await asyncio.wait_for(
-                asyncio.shield(pending.future),
-                timeout=timeout,
-            )
+            try:
+                post = await self.api.create_post(
+                    session.channel_id,
+                    card_text,
+                    root_id=session.root_id,
+                )
+            except Exception as err:  # pylint: disable=broad-exception-caught
+                logger.error("Failed to post permission card #%s: %s",
+                             request_id, err)
+                post = None
+
+            if not post or not post.get("id"):
+                if post is not None:
+                    logger.warning(
+                        "Empty post response for permission card #%s; "
+                        "cancelling",
+                        request_id,
+                    )
+            else:
+                pending.prompt_post_id = post["id"]
+                self._by_post_id[post["id"]] = pending
+                if not pending.future.done():
+                    await self._seed_reactions(post["id"], pending)
+
+                outcome = await asyncio.wait_for(
+                    asyncio.shield(pending.future),
+                    timeout=timeout,
+                )
         except asyncio.TimeoutError:
             self._resolve(
                 pending,
@@ -594,6 +605,8 @@ class PermissionBroker:
                 pending,
                 shield=cancelled_externally,
             )
+            if current_task is not None:
+                self._active_handlers.discard(current_task)
 
         return outcome
 
@@ -783,8 +796,17 @@ class PermissionBroker:
                     count += 1
         return count
 
-    async def cancel_all(self, reason: str = "Bridge shutting down") -> int:
-        """Cancels all pending permission requests across all sessions."""
+    async def cancel_all(
+        self,
+        reason: str = "Bridge shutting down",
+        drain_timeout: float = 2.0,
+    ) -> int:
+        """Cancels all pending permissions and briefly drains handlers."""
+        current = asyncio.current_task()
+        handlers = [
+            t for t in self._active_handlers
+            if t is not current and not t.done()
+        ]
         count = 0
         for pending in list(self._pending.values()):
             if self._resolve(
@@ -794,4 +816,6 @@ class PermissionBroker:
                     detail=reason,
             ):
                 count += 1
+        if handlers and drain_timeout > 0:
+            await asyncio.wait(handlers, timeout=drain_timeout)
         return count

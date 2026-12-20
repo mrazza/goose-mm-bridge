@@ -46,7 +46,7 @@ class ACPClient:
         self._start_lock = asyncio.Lock()
         self._stdin_lock = asyncio.Lock()
         self._permission_tasks: Dict[str, Set[asyncio.Task]] = {}
-        self._pending_permissions: Dict[str, int] = {}
+        self._response_tasks: Set[asyncio.Task] = set()
         self.context_usage: Dict[str, Dict[str, int]] = {}
         self.session_models: Dict[str, Dict[str, Any]] = {}
         self.last_known_models: Optional[Dict[str, Any]] = None
@@ -171,8 +171,10 @@ class ACPClient:
                         method,
                         req_id,
                     )
-                    asyncio.create_task(
+                    task = asyncio.create_task(
                         self._send_unsupported_method_response(req_id, method))
+                    self._response_tasks.add(task)
+                    task.add_done_callback(self._response_tasks.discard)
                 elif (method is None and req_id is not None and
                       req_id in self.pending_requests):
                     if not self.pending_requests[req_id].done():
@@ -247,10 +249,11 @@ class ACPClient:
                     err,
                 )
 
+    def _has_pending_permissions(self, session_id: str) -> bool:
+        return bool(self._permission_tasks.get(session_id))
+
     def _spawn_permission_task(self, req_id: Any, params: dict) -> None:
         session_id = str(params.get("sessionId") or "")
-        self._pending_permissions[session_id] = (
-            self._pending_permissions.get(session_id, 0) + 1)
         task = asyncio.create_task(
             self._handle_permission_request(session_id, req_id, params))
         tasks = self._permission_tasks.setdefault(session_id, set())
@@ -302,12 +305,6 @@ class ACPClient:
                 )
             except Exception:  # pylint: disable=broad-exception-caught
                 pass
-        finally:
-            remaining = self._pending_permissions.get(session_id, 0) - 1
-            if remaining <= 0:
-                self._pending_permissions.pop(session_id, None)
-            else:
-                self._pending_permissions[session_id] = remaining
 
     def _cancel_permission_tasks(
         self,
@@ -319,14 +316,12 @@ class ACPClient:
                     if not task.done():
                         task.cancel()
             self._permission_tasks.clear()
-            self._pending_permissions.clear()
             return
 
         tasks = self._permission_tasks.pop(session_id, set())
         for task in list(tasks):
             if not task.done():
                 task.cancel()
-        self._pending_permissions.pop(session_id, None)
 
     async def _send_raw_request(
         self,
@@ -530,6 +525,10 @@ class ACPClient:
     async def terminate(self, timeout: float = 3.0) -> None:
         """Terminates the ACP subprocess and clears all session state."""
         self._cancel_permission_tasks()
+        for task in list(self._response_tasks):
+            if not task.done():
+                task.cancel()
+        self._response_tasks.clear()
         self.session_queues.clear()
         self.session_models.clear()
         self.context_usage.clear()
@@ -624,7 +623,7 @@ class ACPClient:
                     raise RuntimeError(
                         "Agent ACP process terminated during prompt")
 
-                if self._pending_permissions.get(session_id, 0) > 0:
+                if self._has_pending_permissions(session_id):
                     last_activity = time.time()
                 elif time.time() - last_activity > self.config.rpc_timeout:
                     logger.error("Request session/prompt timed out after %ss",
